@@ -32,75 +32,107 @@ jobs:
       - name: Install Dependencies
         run: pip install pandas scikit-learn xgboost mlflow joblib numpy --quiet
 
-      # Stage 1 - Data Ingestion
+      # ── Stage 1: Data Ingestion ──────────────────────────
       - name: Data Ingestion
         run: |
           if [ "$FAIL_STAGE" == "ingest" ]; then
+            echo "METRIC data_rows=0"
+            echo "METRIC num_features=0"
+            echo "METRIC ingest_duration_s=0"
             echo "ERROR: Data source unreachable - HTTP 503"
             exit 1
           fi
           python -c "
           from sklearn.datasets import load_iris
-          import pandas as pd, os
-          data = load_iris(as_frame=True)
-          df = data.frame
+          import pandas as pd, os, time
+          start = time.time()
+          data  = load_iris(as_frame=True)
+          df    = data.frame
           os.makedirs('data', exist_ok=True)
           df.to_csv('data/raw.csv', index=False)
-          print(f'Ingested {df.shape[0]} rows, {df.shape[1]} columns')
+          duration = round(time.time() - start, 3)
+          print(f'METRIC data_rows={len(df)}')
+          print(f'METRIC num_features={len(df.columns)-1}')
+          print(f'METRIC ingest_duration_s={duration}')
+          print(f'Ingested {len(df)} rows, {len(df.columns)} columns')
           "
 
-      # Stage 2 - Data Validation
+      # ── Stage 2: Data Validation ─────────────────────────
       - name: Data Validation
         run: |
           if [ "$FAIL_STAGE" == "validate" ]; then
+            echo "METRIC null_count=999"
+            echo "METRIC duplicate_count=0"
+            echo "METRIC validation_passed=0"
             echo "ERROR: Data drift detected - feature distribution mismatch"
             exit 1
           fi
           python -c "
           import pandas as pd
           df = pd.read_csv('data/raw.csv')
-          assert df.isnull().sum().sum() == 0, 'Null values found'
-          assert df.shape[0] > 50, 'Insufficient data rows'
-          print(f'Validation passed: {df.shape[0]} rows, 0 nulls')
+          null_count      = int(df.isnull().sum().sum())
+          duplicate_count = int(df.duplicated().sum())
+          data_rows       = len(df)
+          assert null_count == 0, 'Null values found'
+          assert data_rows > 50, 'Insufficient data rows'
+          print(f'METRIC null_count={null_count}')
+          print(f'METRIC duplicate_count={duplicate_count}')
+          print(f'METRIC validation_passed=1')
+          print(f'Validation passed: {data_rows} rows')
           "
 
-      # Stage 3 - Feature Engineering
+      # ── Stage 3: Feature Engineering ─────────────────────
       - name: Feature Engineering
         run: |
           if [ "$FAIL_STAGE" == "feature" ]; then
+            echo "METRIC feature_eng_duration_s=0"
+            echo "METRIC scaled_features=0"
             echo "ERROR: Feature engineering failed - unexpected column types"
             exit 1
           fi
           python -c "
-          import pandas as pd
+          import pandas as pd, time
           from sklearn.preprocessing import StandardScaler
-          df = pd.read_csv('data/raw.csv')
-          X = df.drop(columns=['target'])
-          y = df['target']
-          scaler = StandardScaler()
+          start = time.time()
+          df    = pd.read_csv('data/raw.csv')
+          X     = df.drop(columns=['target'])
+          y     = df['target']
+          scaler   = StandardScaler()
           X_scaled = pd.DataFrame(scaler.fit_transform(X), columns=X.columns)
           X_scaled['target'] = y.values
           X_scaled.to_csv('data/processed.csv', index=False)
+          duration = round(time.time() - start, 3)
+          print(f'METRIC feature_eng_duration_s={duration}')
+          print(f'METRIC scaled_features={len(X.columns)}')
           print(f'Feature engineering done: {X_scaled.shape}')
           "
 
-      # Stage 4 - Model Training
+      # ── Stage 4: Model Training ───────────────────────────
       - name: Model Training
         run: |
           if [ "$FAIL_STAGE" == "train" ]; then
+            echo "METRIC train_duration_s=0"
+            echo "METRIC model_size_kb=0"
+            echo "METRIC train_samples=0"
+            echo "METRIC test_samples=0"
+            echo "METRIC model_type_enc=0"
             echo "ERROR: Training failed - memory limit exceeded"
             exit 1
           fi
           python -c "
-          import pandas as pd, joblib, os
+          import pandas as pd, joblib, os, time
           from sklearn.ensemble import RandomForestClassifier
           from sklearn.linear_model import LogisticRegression
           from xgboost import XGBClassifier
           from sklearn.model_selection import train_test_split
+
           df = pd.read_csv('data/processed.csv')
-          X = df.drop(columns=['target'])
-          y = df['target']
-          X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+          X  = df.drop(columns=['target'])
+          y  = df['target']
+          X_train, X_test, y_train, y_test = train_test_split(
+              X, y, test_size=0.2, random_state=42)
+
+          start      = time.time()
           model_type = '$MODEL_TYPE'
           if model_type == 'rf':
               model = RandomForestClassifier(n_estimators=20, random_state=42)
@@ -108,65 +140,107 @@ jobs:
               model = XGBClassifier(n_estimators=20, random_state=42, eval_metric='mlogloss')
           else:
               model = LogisticRegression(max_iter=200)
+
           model.fit(X_train, y_train)
+          train_duration = round(time.time() - start, 3)
+
           os.makedirs('models', exist_ok=True)
           joblib.dump(model, 'models/model.pkl')
           joblib.dump((X_test, y_test), 'models/test_data.pkl')
+
+          model_size_kb  = round(os.path.getsize('models/model.pkl') / 1024, 2)
+          model_type_enc = ['lr','rf','xgb'].index(model_type)
+
+          print(f'METRIC train_duration_s={train_duration}')
+          print(f'METRIC model_size_kb={model_size_kb}')
+          print(f'METRIC train_samples={len(X_train)}')
+          print(f'METRIC test_samples={len(X_test)}')
+          print(f'METRIC model_type_enc={model_type_enc}')
           print(f'Model trained: {model_type}')
           "
 
-      # Stage 5 - Model Evaluation
+      # ── Stage 5: Model Evaluation ─────────────────────────
       - name: Model Evaluation
         run: |
           if [ "$FAIL_STAGE" == "evaluate" ]; then
-            echo "ERROR: Accuracy 0.61 below minimum threshold 0.75"
+            echo "METRIC accuracy=0.45"
+            echo "METRIC f1_score=0.0"
+            echo "METRIC precision=0.0"
+            echo "METRIC recall=0.0"
+            echo "METRIC roc_auc=0.0"
+            echo "METRIC meets_threshold=0"
+            echo "ERROR: Accuracy 0.45 below minimum threshold 0.75"
             exit 1
           fi
           python -c "
           import joblib
-          from sklearn.metrics import accuracy_score, f1_score
-          model = joblib.load('models/model.pkl')
+          from sklearn.metrics import (accuracy_score, f1_score,
+                                       precision_score, recall_score,
+                                       roc_auc_score)
+          model          = joblib.load('models/model.pkl')
           X_test, y_test = joblib.load('models/test_data.pkl')
-          preds = model.predict(X_test)
-          acc = accuracy_score(y_test, preds)
-          f1  = f1_score(y_test, preds, average='weighted')
-          print(f'Accuracy: {acc:.4f}, F1: {f1:.4f}')
-          assert acc >= 0.75, f'Accuracy {acc:.4f} below threshold 0.75'
+          preds          = model.predict(X_test)
+          proba          = model.predict_proba(X_test)
+
+          acc  = round(accuracy_score(y_test, preds), 4)
+          f1   = round(f1_score(y_test, preds, average='weighted'), 4)
+          prec = round(precision_score(y_test, preds, average='weighted'), 4)
+          rec  = round(recall_score(y_test, preds, average='weighted'), 4)
+          auc  = round(roc_auc_score(y_test, proba, multi_class='ovr'), 4)
+
+          print(f'METRIC accuracy={acc}')
+          print(f'METRIC f1_score={f1}')
+          print(f'METRIC precision={prec}')
+          print(f'METRIC recall={rec}')
+          print(f'METRIC roc_auc={auc}')
+          print(f'METRIC meets_threshold={int(acc >= 0.75)}')
+          assert acc >= 0.75, f'Accuracy {acc} below threshold 0.75'
           "
 
-      # Stage 6 - Model Registration
+      # ── Stage 6: Model Registration ───────────────────────
       - name: Model Registration
         run: |
           if [ "$FAIL_STAGE" == "register" ]; then
+            echo "METRIC model_registered=0"
+            echo "METRIC registry_duration_s=0"
             echo "ERROR: MLflow registry unavailable - connection timeout"
             exit 1
           fi
           python -c "
-          import mlflow, joblib
+          import mlflow, joblib, time
           from sklearn.metrics import accuracy_score
+          start = time.time()
           mlflow.set_tracking_uri('sqlite:///mlflow.db')
-          model = joblib.load('models/model.pkl')
+          model          = joblib.load('models/model.pkl')
           X_test, y_test = joblib.load('models/test_data.pkl')
-          acc = accuracy_score(y_test, model.predict(X_test))
+          acc            = accuracy_score(y_test, model.predict(X_test))
           with mlflow.start_run():
               mlflow.log_param('model_type', '$MODEL_TYPE')
               mlflow.log_metric('accuracy', acc)
+          duration = round(time.time() - start, 3)
+          print(f'METRIC model_registered=1')
+          print(f'METRIC registry_duration_s={duration}')
           print(f'Model registered. Accuracy: {acc:.4f}')
           "
 
-      # Stage 7 - Model Deployment
+      # ── Stage 7: Model Deployment ──────────────────────────
       - name: Model Deployment
         run: |
           if [ "$FAIL_STAGE" == "deploy" ]; then
+            echo "METRIC model_deployed=0"
+            echo "METRIC deploy_duration_s=0"
             echo "ERROR: Container registry push failed - authentication error"
             exit 1
           fi
           python -c "
-          import json, os
-          meta = {'status': 'deployed', 'model': '$MODEL_TYPE', 'endpoint': '/predict'}
+          import json, os, time
+          start = time.time()
+          meta  = {'status': 'deployed', 'model': '$MODEL_TYPE', 'endpoint': '/predict'}
           os.makedirs('deployment', exist_ok=True)
           with open('deployment/metadata.json','w') as f:
               json.dump(meta, f)
-          print('Model deployed successfully')
-          print(json.dumps(meta, indent=2))
+          duration = round(time.time() - start, 3)
+          print(f'METRIC model_deployed=1')
+          print(f'METRIC deploy_duration_s={duration}')
+          print(f'Model deployed successfully')
           "
